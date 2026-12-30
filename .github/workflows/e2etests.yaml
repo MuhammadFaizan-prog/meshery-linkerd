@@ -26,8 +26,15 @@ jobs:
       - name: Get latest release tag
         id: gettag
         run: |
-           NEW_LINKERD_VERSION=$(curl --silent "https://api.github.com/repos/linkerd/linkerd2/releases" | jq ' .[] | select(.tag_name|test("stable")) | ."tag_name"' | sed -n 1p$'\n' | tr -d '"')
-           echo "::set-output name=release::$NEW_LINKERD_VERSION"
+          set -euo pipefail
+          # linkerd2 only publishes edge-* releases now, so take the newest
+          # linkerd-control-plane chart from the edge Helm repo and its edge tag.
+          helm repo add linkerd-edge https://helm.linkerd.io/edge
+          chart=$(helm search repo linkerd-edge/linkerd-control-plane -o json)
+          release=$(jq -r '.[0].app_version' <<< "$chart")
+          [[ "$release" =~ ^edge-[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "chart=$(jq -r '.[0].version' <<< "$chart")" >> "$GITHUB_OUTPUT"
       - name: Get stable release version
         id: getstabletag
         run: |
@@ -36,16 +43,53 @@ jobs:
           else
             echo "version=edge" >> $GITHUB_ENV
           fi
-      - name: Change service mesh version in patternfile
-        run: | 
-           yq e -i '.services.linkerd.version="${{ steps.gettag.outputs.release }}"' ./.github/install/deploy.yaml 
-           cat ./.github/install/deploy.yaml
+      - name: Render the Linkerd design
+        env:
+          CHART: ${{ steps.gettag.outputs.chart }}
+        run: |
+          set -euo pipefail
+          # The control plane needs an identity trust anchor and issuer.
+          openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+          openssl req -x509 -new -key ca.key -sha256 -days 2 \
+            -subj "/CN=root.linkerd.cluster.local" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign" -out ca.crt
+          openssl ecparam -name prime256v1 -genkey -noout -out issuer.key
+          openssl req -new -key issuer.key -subj "/CN=identity.linkerd.cluster.local" |
+            openssl x509 -req -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -sha256 \
+              -extfile <(printf 'basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n') \
+              -out issuer.crt
+          cat > linkerd.yaml <<'EOF'
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: linkerd-system
+            annotations:
+              linkerd.io/inject: disabled
+            labels:
+              linkerd.io/is-control-plane: "true"
+              linkerd.io/control-plane-ns: linkerd-system
+              config.linkerd.io/admission-webhooks: disabled
+          EOF
+          echo "---" >> linkerd.yaml
+          helm template linkerd-crds linkerd-edge/linkerd-crds --version "$CHART" \
+            --namespace linkerd-system --set installGatewayAPI=true >> linkerd.yaml
+          helm template linkerd-control-plane linkerd-edge/linkerd-control-plane --version "$CHART" \
+            --namespace linkerd-system \
+            --set-file identityTrustAnchorsPEM=ca.crt \
+            --set-file identity.issuer.tls.crtPEM=issuer.crt \
+            --set-file identity.issuer.tls.keyPEM=issuer.key >> linkerd.yaml
+          yq -N -o=json -I=0 'select(. != null)' linkerd.yaml |
+            python3 .github/scripts/build_design.py linkerd \
+              "linkerd-destination linkerd-identity linkerd-proxy-injector" > deploy.json
+          jq '{name, schemaVersion, components: [.components[] | "\(.component.kind)/\(.displayName)"]}' deploy.json
       - name: Uploading file
         uses: actions/upload-artifact@v6
         with:
           name: patternfile
-          path: ./.github/install/deploy.yaml
+          path: deploy.json
           overwrite: true
+          if-no-files-found: error
 
   TestLinkerd:
     needs: SetPatternfile
@@ -57,7 +101,7 @@ jobs:
       deployment_url: https://raw.githubusercontent.com/meshery/meshery/master/install/deployment_yamls/k8s/meshery-linkerd-deployment.yaml
       service_url: https://raw.githubusercontent.com/meshery/meshery/master/install/deployment_yamls/k8s/meshery-linkerd-service.yaml
       adapter_name: linkerd
-      patternfile_name: deploy.yaml
+      patternfile_name: deploy.json
       provider: Local
       k8s_version: v1.22.15
       sm_version: ${{ needs.SetPatternfile.outputs.sm_version }}
